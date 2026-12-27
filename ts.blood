@@ -14,6 +14,7 @@ extern service Sys {
     fn splice(h: u32, text: u32, old_start: u32, old_end: u32, start_row: u32, repl: [u8], ms: u32, mut out: [u32]) -> u32 = "yc_ts_splice";
     fn splice_us(h: u32, text: u32, old_start: u32, old_end: u32, start_row: u32, repl: [u8], us: u32, mut out: [u32]) -> u32 = "yc_ts_splice_us";
     fn tidy() = "yc_ts_tidy";
+    fn trim() = "yc_ts_trim";
     fn front(pid: u64) -> u32 = "yc_ts_front";
     fn frames(most: u32, drop: u32) = "yc_ts_frames";
     fn late(text: u32) -> u32 = "yc_ts_late";
@@ -89,6 +90,9 @@ pub fn keep_frames(most: u32, drop: bool) needs { ts.Sys } { ts.Sys.frames(most,
 
 /// Gives memory that a burst of work has freed back to the system, on a thread.
 pub fn tidy() needs { ts.Sys } { ts.Sys.tidy() }
+
+/// Releases idle decl-only queries and shrinks oversized held source buffers (zero hot-path cost).
+pub fn trim() needs { ts.Sys } { ts.Sys.trim() }
 
 /// As long as it takes, for [[Grammar.update]].
 pub const NO_LIMIT: u32 = 0xFFFF_FFFF
@@ -174,7 +178,10 @@ pub struct Answer { pub id: u32, priv at: u64 = 0, priv end: u64 }
 @derive(Copy, Eq, Show)
 pub struct Named { pub capture: u32, pub row: u64, pub col: u64, priv from: u64, priv to: u64 }
 
-pub fn Crew.new() -> Crew needs { ts.Sys } { Crew { handle: ts.Sys.crew(), room: Vec.filled<u8>(65536, 0), size: Vec.filled<u32>(2, 0) } }
+pub fn Crew.new() -> Crew needs { ts.Sys } { Crew { handle: ts.Sys.crew(), room: [], size: Vec.filled<u32>(2, 0) } }
+
+/// Releases the reusable IPC buffer once background indexing is idle.
+pub fn Crew.trim(mut c: Crew) { c.room = [] }
 
 pub fn Crew.dismiss(c: Crew) needs { ts.Sys } { ts.Sys.dismiss(c.handle) }
 
@@ -190,6 +197,7 @@ pub fn Crew.ask(c: Crew, g: Grammar, id: u32, path: str) -> bool needs { ts.Sys 
 
 /// Takes the next answer, if one has come.
 pub fn Crew.answer(mut c: Crew) -> Option<Answer> needs { ts.Sys } {
+    if c.room.is_empty() { c.room = Vec.filled<u8>(16384, 0) }
     c.size[0] = 0
     c.size[1] = 0
     let got = ts.Sys.answer(c.handle, mut c.size, mut c.room)

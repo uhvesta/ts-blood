@@ -29,8 +29,9 @@
 typedef struct Chunk { struct Chunk *next; size_t size; } Chunk;
 typedef struct Spare { struct Spare *next; } Spare;
 
-#define FIRST_CHUNK ((size_t)1 << 20)
-#define MOST_KEPT ((size_t)16 << 20)
+#define FIRST_CHUNK ((size_t)256 << 10)
+#define MOST_KEPT ((size_t)2 << 20)
+#define WORKER_STACK ((size_t)1 << 20)
 #define CLASSES 33
 
 typedef struct {
@@ -216,6 +217,25 @@ static uint8_t classify_rx(const char *pat, uint32_t len) {
     return RX_NONE;
 }
 
+static void build_decl_query(Grammar *g) {
+    if (!g || !g->query || !g->decl_kind || !g->has_decl || g->decl_query) return;
+    TSQuery *dq = ts_query_copy(g->query);
+    if (!dq) return;
+    uint32_t pcount = ts_query_pattern_count(dq);
+    uint32_t ccount = ts_query_capture_count(dq);
+    for (uint32_t p = 0; p < pcount; p++) {
+        bool has = false;
+        for (uint32_t c = 0; c < ccount; c++) {
+            if (g->decl_kind[c] && ts_query_capture_quantifier_for_id(dq, p, c) != TSQuantifierZero) {
+                has = true;
+                break;
+            }
+        }
+        if (!has) ts_query_disable_pattern(dq, p);
+    }
+    g->decl_query = dq;
+}
+
 // Compiles a highlight query. Returns READY, or the byte offset of the error.
 static int64_t compile(Grammar *g, const char *src, uint32_t len) {
     uint32_t at = 0;
@@ -249,7 +269,8 @@ static int64_t compile(Grammar *g, const char *src, uint32_t len) {
             }
         }
     }
-    // Precompute capture classification and a stripped decl-only query for background symbol indexing.
+    // Classify declaration captures; the stripped decl-only query is materialized lazily in yc_ts_ask
+    // and released on idle via yc_ts_trim so unused grammars keep zero duplicate TSQuery memory.
     uint32_t ccount = ts_query_capture_count(q);
     g->decl_kind = calloc(ccount ? ccount : 1, 1);
     bool any_decl_cap = false;
@@ -263,24 +284,7 @@ static int64_t compile(Grammar *g, const char *src, uint32_t len) {
             }
         }
     }
-    if (any_decl_cap) {
-        TSQuery *dq = ts_query_copy(q);
-        if (dq) {
-            bool active = false;
-            for (uint32_t p = 0; p < pcount; p++) {
-                bool has = false;
-                for (uint32_t c = 0; c < ccount; c++) {
-                    if (g->decl_kind[c] && ts_query_capture_quantifier_for_id(dq, p, c) != TSQuantifierZero) {
-                        has = true;
-                        break;
-                    }
-                }
-                if (has) active = true; else ts_query_disable_pattern(dq, p);
-            }
-            g->decl_query = dq;
-            g->has_decl = active;
-        }
-    }
+    g->has_decl = any_decl_cap;
     return READY;
 }
 
@@ -756,7 +760,7 @@ static uint32_t start_late(Grammar *g, Held *t, TSTree *old, uint8_t *copy, size
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&attr, 4u << 20);
+        pthread_attr_setstacksize(&attr, WORKER_STACK);
         bool went = pthread_create(&l->thread, &attr, parse_late, l) == 0;
         pthread_attr_destroy(&attr);
         if (went) {
@@ -996,7 +1000,7 @@ typedef struct { Job *first, *last; } Queue;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_some = PTHREAD_COND_INITIALIZER;
 static Queue g_todo, g_done;
-static uint32_t g_workers = 0, g_owners = 0;
+static uint32_t g_workers = 0, g_owners = 0, g_busy_workers = 0;
 // Owners that closed: what a worker still finds for one is thrown away. Guarded by g_lock.
 static uint32_t *g_closed = NULL, g_closed_len = 0;
 
@@ -1105,6 +1109,7 @@ static void *worker(void *unused) {
         Job *j = g_todo.first;
         g_todo.first = j->next;
         if (!g_todo.first) g_todo.last = NULL;
+        g_busy_workers++;
         // A copy: the table's slot is filled before a job can name it, and never changes after.
         Grammar g = g_table[j->grammar - 1];
         pthread_mutex_unlock(&g_lock);
@@ -1113,6 +1118,7 @@ static void *worker(void *unused) {
         t_arena.on = false;
         arena_clear(&t_arena, MOST_KEPT);
         pthread_mutex_lock(&g_lock);
+        g_busy_workers--;
         bool closed = false;
         for (uint32_t i = 0; i < g_closed_len; i++) closed |= g_closed[i] == j->owner;
         if (closed) job_free(j); else put(&g_done, j);
@@ -1130,7 +1136,7 @@ uint32_t yc_ts_crew(void) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&attr, 4u << 20);
+        pthread_attr_setstacksize(&attr, WORKER_STACK);
         for (uint32_t i = 0; i < want; i++) {
             pthread_t t;
             if (pthread_create(&t, &attr, worker, NULL) == 0) g_workers++;
@@ -1155,15 +1161,41 @@ void yc_ts_dismiss(uint32_t owner) {
 uint32_t yc_ts_ask(uint32_t owner, uint32_t h, uint32_t id, const char *path) {
     Grammar *g = grammar_at(h);
     if (!g || !g->query || owner == 0) return 0;
+    if (!g->has_decl) return 0;
     Job *j = calloc(1, sizeof(Job));
     if (!j) return 0;
     *j = (Job){.owner = owner, .id = id, .grammar = h, .path = strdup(path)};
     if (!j->path) { free(j); return 0; }
     pthread_mutex_lock(&g_lock);
+    if (!g->decl_query) build_decl_query(g);
     put(&g_todo, j);
     pthread_cond_signal(&g_some);
     pthread_mutex_unlock(&g_lock);
     return 1;
+}
+
+// Reclaims idle C-side memory with zero impact on hot-path editing: shrinks oversized held source
+// capacities and drops cached decl-only queries once background indexing is idle.
+void yc_ts_trim(void) {
+    for (uint32_t i = 0; i < g_held_len; i++) {
+        Held *t = &g_held[i];
+        if (!t->used || t->late || !t->src) continue;
+        if (t->cap > t->len * 2 + 4096) {
+            size_t want = t->len ? t->len : 1;
+            uint8_t *shrunk = realloc(t->src, want);
+            if (shrunk) { t->src = shrunk; t->cap = want; }
+        }
+    }
+    pthread_mutex_lock(&g_lock);
+    if (!g_todo.first && g_busy_workers == 0) {
+        for (uint32_t i = 0; i < g_len; i++) {
+            if (g_table[i].decl_query) {
+                ts_query_delete(g_table[i].decl_query);
+                g_table[i].decl_query = NULL;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 // Takes one answer: its size goes to size[1] and its id to size[0]. Returns 0 when none waits,
