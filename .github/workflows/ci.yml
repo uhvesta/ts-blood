@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-test-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af
+        with:
+          version: '0.0.23'
+      - name: Check
+        run: blood check
+      - name: Test
+        run: blood test
+      - name: Blood lint
+        run: blood lint
+      - name: Format diff (advisory)
+        uses: uhvesta/blood-fmt@main
+        with:
+          mode: diff
+          paths: .
+          fail-on-diff: false
+      - name: Centrifuge complexity & layout report (advisory)
+        uses: uhvesta/centrifuge@main
+        with:
+          args: --summary .
+          fail-on-warnings: false
