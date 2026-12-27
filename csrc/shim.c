@@ -29,8 +29,8 @@
 typedef struct Chunk { struct Chunk *next; size_t size; } Chunk;
 typedef struct Spare { struct Spare *next; } Spare;
 
-#define FIRST_CHUNK ((size_t)256 << 10)
-#define MOST_KEPT ((size_t)2 << 20)
+#define FIRST_CHUNK ((size_t)512 << 10)
+#define MOST_KEPT ((size_t)1 << 20)
 #define WORKER_STACK ((size_t)1 << 20)
 #define CLASSES 33
 
