@@ -496,7 +496,9 @@ typedef struct {
     Found found;
 } Held;
 
-// Its thread owns all of this until `done`.
+enum { LATE_RUNNING = 0, LATE_DONE = 1, LATE_ABANDONED = 2 };
+
+// Its thread owns all of this until `state` transitions from LATE_RUNNING.
 typedef struct Late {
     pthread_t thread;
     Grammar *grammar;
@@ -505,10 +507,10 @@ typedef struct Late {
     uint8_t *src;
     size_t len;
     uint32_t from, to;
-    uint64_t began, took;
+    uint64_t began, took; // microseconds
     Found found;
-    atomic_bool stop, done;
-    bool joined;
+    atomic_bool stop;
+    atomic_int state;
 } Late;
 
 static Held *g_held = NULL;
@@ -516,17 +518,23 @@ static uint32_t g_held_len = 0;
 
 static Held *held_at(uint32_t t) { return t == 0 || t > g_held_len || !g_held[t - 1].used ? NULL : &g_held[t - 1]; }
 
-static void end_late(Held *t) {
-    Late *l = t->late;
-    if (!l) return;
-    atomic_store(&l->stop, true);
-    if (!l->joined) pthread_join(l->thread, NULL);
+static void free_late(Late *l) {
     if (l->old) ts_tree_delete(l->old);
     if (l->tree) ts_tree_delete(l->tree);
     free(l->src);
     free(l->found.out);
     free(l);
+}
+
+static void end_late(Held *t) {
+    Late *l = t->late;
+    if (!l) return;
     t->late = NULL;
+    atomic_store(&l->stop, true);
+    int expected = LATE_RUNNING;
+    if (!atomic_compare_exchange_strong(&l->state, &expected, LATE_ABANDONED)) {
+        free_late(l);
+    }
 }
 
 static void forget(Held *t) {
@@ -602,13 +610,13 @@ static const char *read_text(void *payload, uint32_t at, TSPoint point, uint32_t
     return *n ? (const char *)t->src + at : "";
 }
 
-static uint64_t now_ms(void) {
+static uint64_t now_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+    return (uint64_t)t.tv_sec * 1000000ULL + (uint64_t)t.tv_nsec / 1000ULL;
 }
 
-static bool past(TSParseState *s) { return now_ms() >= *(const uint64_t *)s->payload; }
+static bool past(TSParseState *s) { return now_us() >= *(const uint64_t *)s->payload; }
 
 static bool told_to_stop(TSParseState *s) { return atomic_load(&((Late *)s->payload)->stop); }
 
@@ -693,21 +701,27 @@ static void *parse_late(void *arg) {
     Late *l = arg;
     l->tree = parse(l->parser, l->old, l->src, l->len, told_to_stop, l);
     ts_parser_delete(l->parser);
+    l->parser = NULL;
     if (l->tree) widen(l->old, l->tree, l->len, &l->from, &l->to);
-    l->took = now_ms() - l->began;
-    if (l->tree) capture_late(l);
-    atomic_store(&l->done, true);
+    l->took = now_us() - l->began;
+    if (l->tree && !atomic_load(&l->stop)) capture_late(l);
+    int expected = LATE_RUNNING;
+    if (!atomic_compare_exchange_strong(&l->state, &expected, LATE_DONE)) {
+        free_late(l);
+    }
     return NULL;
 }
 
-// Takes the finished tree in, though the caller may have moved on to a newer text.
+// Takes a finished tree in, or abandons a still-running stale job without blocking the main thread.
 static void take_late(Held *t) {
     Late *l = t->late;
     if (!l) return;
-    // A tree that is there is of use, even if its captures aren't.
+    t->late = NULL;
     atomic_store(&l->stop, true);
-    pthread_join(l->thread, NULL);
-    l->joined = true;
+    int expected = LATE_RUNNING;
+    if (atomic_compare_exchange_strong(&l->state, &expected, LATE_ABANDONED)) {
+        return;
+    }
     if (l->tree) {
         ts_tree_delete(t->tree);
         free(t->src);
@@ -724,13 +738,13 @@ static void take_late(Held *t) {
         l->tree = NULL;
         l->src = NULL;
     }
-    end_late(t);
+    free_late(l);
 }
 
 // 0 when nothing is parsed on the side for `text`, 1 while something is, 2 once it is there.
 uint32_t yc_ts_late(uint32_t text) {
     Held *t = held_at(text);
-    return !t || !t->late ? 0 : atomic_load(&t->late->done) ? 2 : 1;
+    return !t || !t->late ? 0 : atomic_load(&t->late->state) == LATE_DONE ? 2 : 1;
 }
 
 static uint32_t start_late(Grammar *g, Held *t, TSTree *old, uint8_t *copy, size_t len, uint32_t from, uint32_t to, uint32_t old_begin, uint32_t old_end, uint64_t began) {
@@ -741,6 +755,7 @@ static uint32_t start_late(Grammar *g, Held *t, TSTree *old, uint8_t *copy, size
         *l = (Late){.grammar = g, .parser = next, .old = old, .src = copy, .len = len, .from = from, .to = to, .began = began};
         pthread_attr_t attr;
         pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&attr, 4u << 20);
         bool went = pthread_create(&l->thread, &attr, parse_late, l) == 0;
         pthread_attr_destroy(&attr);
@@ -763,12 +778,9 @@ static uint32_t start_late(Grammar *g, Held *t, TSTree *old, uint8_t *copy, size
     return 0;
 }
 
-// Parses `src`, which replaces what `text` held. `out` gets the bytes whose captures may differ.
-// Returns 1 when that is part of the text, 2 when it is all of it, and 0 on failure. When an edit
-// takes more than `ms` to parse (UINT32_MAX is no limit), a thread does it: this returns 3,
-// and `out` gets the bytes that differ from the text of the call before. Call again with the
-// same text once yc_ts_late says 2.
-uint32_t yc_ts_update(uint32_t h, uint32_t text, const uint8_t *src, size_t len, uint32_t ms, uint32_t *out, size_t cap) {
+// Parses `src`, which replaces what `text` held, with a microsecond synchronous budget (`us`,
+// UINT32_MAX for unlimited). Moves to a detached background thread if exceeded.
+uint32_t yc_ts_update_us(uint32_t h, uint32_t text, const uint8_t *src, size_t len, uint32_t us, uint32_t *out, size_t cap) {
     Grammar *g = grammar_at(h);
     Held *t = held_at(text);
     if (!g || !t || cap < 2 || len > UINT32_MAX) return 0;
@@ -822,9 +834,9 @@ uint32_t yc_ts_update(uint32_t h, uint32_t text, const uint8_t *src, size_t len,
         if (end > to) to = end;
     }
     // Half-typed code can take long at every key. After one that did, the next goes to a thread at once.
-    if (ms != UINT32_MAX && t->took > ms) ms = 0;
-    uint64_t began = now_ms(), due = began + ms;
-    TSTree *tree = parse(g->parser, old, src, len, ms == UINT32_MAX ? NULL : past, &due);
+    if (us != UINT32_MAX && t->took > us) us = 0;
+    uint64_t began = now_us(), due = began + us;
+    TSTree *tree = us == 0 ? NULL : parse(g->parser, old, src, len, us == UINT32_MAX ? NULL : past, &due);
     if (!tree) {
         uint8_t *copy = malloc(len ? len : 1);
         if (!copy) { ts_parser_reset(g->parser); ts_tree_delete(old); return 0; }
@@ -844,17 +856,19 @@ uint32_t yc_ts_update(uint32_t h, uint32_t text, const uint8_t *src, size_t len,
     t->grammar = h;
     t->used = true;
     t->from = t->to = 0;
-    t->took = now_ms() - began;
+    t->took = now_us() - began;
     out[0] = from;
     out[1] = to;
     return 1;
 }
 
-// Incremental fast path: replaces bytes `old_start..old_end` (starting at `start_row`, col 0) in
-// the held text with `repl[0..repl_len]`, avoiding full-file flattening, diffing, and point scans.
-// Returns 1 on success, 3 when moved to a background thread, or 0 if the caller should fall back
-// to `yc_ts_update`.
-uint32_t yc_ts_splice(uint32_t h, uint32_t text, uint32_t old_start, uint32_t old_end, uint32_t start_row, const uint8_t *repl, size_t repl_len, uint32_t ms, uint32_t *out, size_t cap) {
+uint32_t yc_ts_update(uint32_t h, uint32_t text, const uint8_t *src, size_t len, uint32_t ms, uint32_t *out, size_t cap) {
+    uint32_t us = ms == UINT32_MAX ? UINT32_MAX : (ms > UINT32_MAX / 1000u ? UINT32_MAX - 1u : ms * 1000u);
+    return yc_ts_update_us(h, text, src, len, us, out, cap);
+}
+
+// Incremental fast path with microsecond budget (`us`).
+uint32_t yc_ts_splice_us(uint32_t h, uint32_t text, uint32_t old_start, uint32_t old_end, uint32_t start_row, const uint8_t *repl, size_t repl_len, uint32_t us, uint32_t *out, size_t cap) {
     Grammar *g = grammar_at(h);
     Held *t = held_at(text);
     if (!g || !t || cap < 2 || !t->tree || t->grammar != h || t->late) return 0;
@@ -913,9 +927,9 @@ uint32_t yc_ts_splice(uint32_t h, uint32_t text, uint32_t old_start, uint32_t ol
     if (new_len != t->len && tail_len) memmove(t->src + edit_new_end, t->src + edit_old_end, tail_len);
     if (new_mid_len) memcpy(t->src + edit_start, repl + a, new_mid_len);
 
-    if (ms != UINT32_MAX && t->took > ms) ms = 0;
-    uint64_t began = now_ms(), due = began + ms;
-    TSTree *tree = parse(g->parser, old, t->src, new_len, ms == UINT32_MAX ? NULL : past, &due);
+    if (us != UINT32_MAX && t->took > us) us = 0;
+    uint64_t began = now_us(), due = began + us;
+    TSTree *tree = us == 0 ? NULL : parse(g->parser, old, t->src, new_len, us == UINT32_MAX ? NULL : past, &due);
     if (!tree) {
         uint8_t *copy = malloc(new_len ? new_len : 1);
         if (copy && new_len) memcpy(copy, t->src, new_len);
@@ -937,10 +951,15 @@ uint32_t yc_ts_splice(uint32_t h, uint32_t text, uint32_t old_start, uint32_t ol
     t->tree = tree;
     t->len = new_len;
     t->from = t->to = 0;
-    t->took = now_ms() - began;
+    t->took = now_us() - began;
     out[0] = from;
     out[1] = to;
     return 1;
+}
+
+uint32_t yc_ts_splice(uint32_t h, uint32_t text, uint32_t old_start, uint32_t old_end, uint32_t start_row, const uint8_t *repl, size_t repl_len, uint32_t ms, uint32_t *out, size_t cap) {
+    uint32_t us = ms == UINT32_MAX ? UINT32_MAX : (ms > UINT32_MAX / 1000u ? UINT32_MAX - 1u : ms * 1000u);
+    return yc_ts_splice_us(h, text, old_start, old_end, start_row, repl, repl_len, us, out, cap);
 }
 
 // Writes (start, end, capture) triples for the captures that touch bytes `from..to` of a held

@@ -10,7 +10,9 @@ extern service Sys {
     fn hold() -> u32 = "yc_ts_hold";
     fn drop(text: u32) = "yc_ts_drop";
     fn update(h: u32, text: u32, src: [u8], ms: u32, mut out: [u32]) -> u32 = "yc_ts_update";
+    fn update_us(h: u32, text: u32, src: [u8], us: u32, mut out: [u32]) -> u32 = "yc_ts_update_us";
     fn splice(h: u32, text: u32, old_start: u32, old_end: u32, start_row: u32, repl: [u8], ms: u32, mut out: [u32]) -> u32 = "yc_ts_splice";
+    fn splice_us(h: u32, text: u32, old_start: u32, old_end: u32, start_row: u32, repl: [u8], us: u32, mut out: [u32]) -> u32 = "yc_ts_splice_us";
     fn tidy() = "yc_ts_tidy";
     fn front(pid: u64) -> u32 = "yc_ts_front";
     fn frames(most: u32, drop: u32) = "yc_ts_frames";
@@ -107,6 +109,15 @@ pub fn Grammar.update_with(g: Grammar, t: Held, src: [u8], ms: u32, mut out: Vec
     if kind == 0 { .None } else { .Some(Touched { from: out[0], to: out[1], whole: kind == 2, late: kind == 3 }) }
 }
 
+/// Same as [[Grammar.update_with]], taking a microsecond budget (`NO_LIMIT` for unlimited).
+pub fn Grammar.update_us_with(g: Grammar, t: Held, src: [u8], us: u32, mut out: Vec<u32>) -> Option<Touched> needs { ts.Sys } {
+    if out.len() < 2 { out = Vec.filled<u32>(2, 0) }
+    out[0] = 0
+    out[1] = 0
+    let kind = ts.Sys.update_us(g.handle, t.handle, src, us, mut out)
+    if kind == 0 { .None } else { .Some(Touched { from: out[0], to: out[1], whole: kind == 2, late: kind == 3 }) }
+}
+
 /// Incremental fast path: replaces bytes `old_start..old_end` (starting at `start_row`, col 0)
 /// in the held text with `repl`. Returns `.None` if the caller should fall back to [[Grammar.update_with]].
 pub fn Grammar.splice_with(g: Grammar, t: Held, old_start: u32, old_end: u32, start_row: u32, repl: [u8], ms: u32, mut out: Vec<u32>) -> Option<Touched> needs { ts.Sys } {
@@ -114,6 +125,15 @@ pub fn Grammar.splice_with(g: Grammar, t: Held, old_start: u32, old_end: u32, st
     out[0] = 0
     out[1] = 0
     let kind = ts.Sys.splice(g.handle, t.handle, old_start, old_end, start_row, repl, ms, mut out)
+    if kind == 0 { .None } else { .Some(Touched { from: out[0], to: out[1], whole: kind == 2, late: kind == 3 }) }
+}
+
+/// Same as [[Grammar.splice_with]], taking a microsecond budget (`NO_LIMIT` for unlimited).
+pub fn Grammar.splice_us_with(g: Grammar, t: Held, old_start: u32, old_end: u32, start_row: u32, repl: [u8], us: u32, mut out: Vec<u32>) -> Option<Touched> needs { ts.Sys } {
+    if out.len() < 2 { out = Vec.filled<u32>(2, 0) }
+    out[0] = 0
+    out[1] = 0
+    let kind = ts.Sys.splice_us(g.handle, t.handle, old_start, old_end, start_row, repl, us, mut out)
     if kind == 0 { .None } else { .Some(Touched { from: out[0], to: out[1], whole: kind == 2, late: kind == 3 }) }
 }
 
