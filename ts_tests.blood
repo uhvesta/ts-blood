@@ -1,0 +1,24 @@
+namespace ts
+
+test "Held lifecycle and missing grammar load error" {
+    provide { ts.Sys } {
+        let h = Held.new()
+        assert h.handle > 0
+        assert !h.is_late()
+        assert !h.has_come()
+        let empty = h.captures(0, 0)
+        assert empty.is_empty()
+        h.drop()
+        let opened = try Grammar.open("/nonexistent/grammar.dylib", "tree_sitter_nope", "")
+        assert opened is .Err(LoadError.Grammar(_))
+    }
+}
+
+test "Crew starts, polls empty, and dismisses cleanly" {
+    provide { ts.Sys } {
+        let c = Crew.new()
+        assert c.handle > 0
+        assert c.answer() is .None
+        c.dismiss()
+    }
+}
