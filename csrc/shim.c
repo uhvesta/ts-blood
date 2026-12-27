@@ -1,6 +1,7 @@
 // The one piece of C in ycode: loads tree-sitter grammars from shared libraries and runs a
 // highlight query over a buffer. Everything above this file is Blood.
 #include <dlfcn.h>
+#include <fcntl.h>
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
 #elif defined(__GLIBC__)
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <tree_sitter/api.h>
 #include <unistd.h>
@@ -135,16 +137,33 @@ static void ts_give(void *p) {
     if (t_arena.on) arena_give(&t_arena, p); else free(p);
 }
 
+enum {
+    RX_NONE = 0,
+    RX_STARTS_UPPER,     // ^[A-Z]
+    RX_STARTS_LOWER_U,   // ^[a-z_]
+    RX_ALL_CAPS,         // ^[A-Z][A-Z0-9_]+$
+    RX_OPT_U_ALL_CAPS,   // ^_?[A-Z][A-Z0-9_]+$
+    RX_PASCAL_HAS_LOWER, // ^[A-Z][A-Za-z0-9]*[a-z]
+    RX_BLOOD_TYPE,       // ^[A-Z]([A-Za-z0-9]*[a-z][A-Za-z0-9]*)?$
+    RX_UPPER_ALPHA,      // ^[A-Z][a-zA-Z]+$
+    RX_DOC_TRIPLE_SLASH, // ^///
+    RX_DOC_RUST,         // ^//[/!]
+    RX_DOC_JSDOC,        // ^/[*][*]
+    RX_ENDS_F,           // f$
+};
+
 typedef struct {
     const TSLanguage *lang;
     TSParser *parser;
     TSQuery *query;
     TSQuery *decl_query; // copy of `query` with all non-`decl.*` patterns disabled, for background indexing
     uint8_t *decl_kind;  // per-capture: 0 = not decl, 1 = decl.*, 2 = decl.func*
+    uint8_t *pat_has_pred; // per-pattern: 1 if pattern has any predicate steps
     bool has_decl;
     TSQueryCursor *cursor; // main-thread reusable cursor for `yc_ts_captures`
     regex_t *regex;      // one slot per query string, compiled if a #match? names it
-    uint8_t *regex_set;  // 1 = compiled
+    uint8_t *regex_set;  // 1 = POSIX regex compiled
+    uint8_t *fast_rx;    // RX_* opcode for fast inline evaluation without regexec
     char *source;        // the query's text, until it is compiled
     uint32_t source_len;
     int64_t state;       // COMING, READY, or the byte offset of the query's error; under g_made_lock
@@ -182,6 +201,21 @@ uint32_t yc_ts_load(const char *path, const char *symbol) {
 static pthread_mutex_t g_made_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_made = PTHREAD_COND_INITIALIZER;
 
+static uint8_t classify_rx(const char *pat, uint32_t len) {
+    if (len == 6 && memcmp(pat, "^[A-Z]", 6) == 0) return RX_STARTS_UPPER;
+    if (len == 7 && memcmp(pat, "^[a-z_]", 7) == 0) return RX_STARTS_LOWER_U;
+    if (len == 17 && memcmp(pat, "^[A-Z][A-Z0-9_]+$", 17) == 0) return RX_ALL_CAPS;
+    if (len == 19 && memcmp(pat, "^_?[A-Z][A-Z0-9_]+$", 19) == 0) return RX_OPT_U_ALL_CAPS;
+    if (len == 23 && memcmp(pat, "^[A-Z][A-Za-z0-9]*[a-z]", 23) == 0) return RX_PASCAL_HAS_LOWER;
+    if (len == 39 && memcmp(pat, "^[A-Z]([A-Za-z0-9]*[a-z][A-Za-z0-9]*)?$", 39) == 0) return RX_BLOOD_TYPE;
+    if (len == 15 && memcmp(pat, "^[A-Z][a-zA-Z]+$", 15) == 0) return RX_UPPER_ALPHA;
+    if (len == 4 && memcmp(pat, "^///", 4) == 0) return RX_DOC_TRIPLE_SLASH;
+    if (len == 7 && memcmp(pat, "^//[/!]", 7) == 0) return RX_DOC_RUST;
+    if (len == 8 && memcmp(pat, "^/[*][*]", 8) == 0) return RX_DOC_JSDOC;
+    if (len == 2 && memcmp(pat, "f$", 2) == 0) return RX_ENDS_F;
+    return RX_NONE;
+}
+
 // Compiles a highlight query. Returns READY, or the byte offset of the error.
 static int64_t compile(Grammar *g, const char *src, uint32_t len) {
     uint32_t at = 0;
@@ -192,18 +226,27 @@ static int64_t compile(Grammar *g, const char *src, uint32_t len) {
     g->query = q;
     g->regex = calloc(n ? n : 1, sizeof(regex_t));
     g->regex_set = calloc(n ? n : 1, 1);
-    if (!g->regex || !g->regex_set) return 0;
-    // Compiled here, so that the workers only read them.
+    g->fast_rx = calloc(n ? n : 1, 1);
     uint32_t pcount = ts_query_pattern_count(q);
+    g->pat_has_pred = calloc(pcount ? pcount : 1, 1);
+    if (!g->regex || !g->regex_set || !g->fast_rx || !g->pat_has_pred) return 0;
+    // Compiled here, so that the workers only read them.
     for (uint32_t p = 0; p < pcount; p++) {
         uint32_t steps = 0;
         const TSQueryPredicateStep *s = ts_query_predicates_for_pattern(q, p, &steps);
+        if (steps > 0) g->pat_has_pred[p] = 1;
         for (uint32_t i = 0; i + 2 < steps; i++) {
             if (s[i].type != TSQueryPredicateStepTypeString || s[i + 2].type != TSQueryPredicateStepTypeString) continue;
-            uint32_t len = 0, id = s[i + 2].value_id;
-            const char *op = ts_query_string_value_for_id(q, s[i].value_id, &len);
-            if ((strcmp(op, "match?") != 0 && strcmp(op, "not-match?") != 0) || g->regex_set[id]) continue;
-            g->regex_set[id] = regcomp(&g->regex[id], ts_query_string_value_for_id(q, id, &len), REG_EXTENDED | REG_NOSUB) == 0;
+            uint32_t op_len = 0, pat_len = 0, id = s[i + 2].value_id;
+            const char *op = ts_query_string_value_for_id(q, s[i].value_id, &op_len);
+            if ((strcmp(op, "match?") != 0 && strcmp(op, "not-match?") != 0) || g->regex_set[id] || g->fast_rx[id]) continue;
+            const char *pat = ts_query_string_value_for_id(q, id, &pat_len);
+            uint8_t fast = classify_rx(pat, pat_len);
+            if (fast != RX_NONE) {
+                g->fast_rx[id] = fast;
+            } else {
+                g->regex_set[id] = regcomp(&g->regex[id], pat, REG_EXTENDED | REG_NOSUB) == 0;
+            }
         }
     }
     // Precompute capture classification and a stripped decl-only query for background symbol indexing.
@@ -316,7 +359,70 @@ static bool node_text(const TSQueryMatch *m, uint32_t cap_id, const uint8_t *src
     return false;
 }
 
+static inline bool is_ascii_alnum(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
 static bool match_regex(Grammar *g, uint32_t str_id, const uint8_t *t, uint32_t n) {
+    uint8_t fast = g->fast_rx ? g->fast_rx[str_id] : RX_NONE;
+    if (fast != RX_NONE) {
+        switch (fast) {
+            case RX_STARTS_UPPER:
+                return n >= 1 && t[0] >= 'A' && t[0] <= 'Z';
+            case RX_STARTS_LOWER_U:
+                return n >= 1 && ((t[0] >= 'a' && t[0] <= 'z') || t[0] == '_');
+            case RX_ALL_CAPS:
+                if (n < 2 || t[0] < 'A' || t[0] > 'Z') return false;
+                for (uint32_t i = 1; i < n; i++) {
+                    uint8_t c = t[i];
+                    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
+                }
+                return true;
+            case RX_OPT_U_ALL_CAPS: {
+                uint32_t i = (n > 0 && t[0] == '_') ? 1 : 0;
+                if (n - i < 2 || t[i] < 'A' || t[i] > 'Z') return false;
+                for (i++; i < n; i++) {
+                    uint8_t c = t[i];
+                    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
+                }
+                return true;
+            }
+            case RX_PASCAL_HAS_LOWER:
+                if (n < 2 || t[0] < 'A' || t[0] > 'Z') return false;
+                for (uint32_t i = 1; i < n; i++) {
+                    uint8_t c = t[i];
+                    if (c >= 'a' && c <= 'z') return true;
+                    if (!is_ascii_alnum(c)) return false;
+                }
+                return false;
+            case RX_BLOOD_TYPE: {
+                if (n == 0 || t[0] < 'A' || t[0] > 'Z') return false;
+                if (n == 1) return true;
+                bool has_lower = false;
+                for (uint32_t i = 1; i < n; i++) {
+                    uint8_t c = t[i];
+                    if (c >= 'a' && c <= 'z') has_lower = true;
+                    else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+                }
+                return has_lower;
+            }
+            case RX_UPPER_ALPHA:
+                if (n < 2 || t[0] < 'A' || t[0] > 'Z') return false;
+                for (uint32_t i = 1; i < n; i++) {
+                    uint8_t c = t[i];
+                    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return false;
+                }
+                return true;
+            case RX_DOC_TRIPLE_SLASH:
+                return n >= 3 && t[0] == '/' && t[1] == '/' && t[2] == '/';
+            case RX_DOC_RUST:
+                return n >= 3 && t[0] == '/' && t[1] == '/' && (t[2] == '/' || t[2] == '!');
+            case RX_DOC_JSDOC:
+                return n >= 3 && t[0] == '/' && t[1] == '*' && t[2] == '*';
+            case RX_ENDS_F:
+                return n >= 1 && t[n - 1] == 'f';
+        }
+    }
     if (!g->regex_set[str_id]) return false;
     char buf[256];
     if (n >= sizeof(buf)) return false;
@@ -485,7 +591,7 @@ static TSPoint point_at(const uint8_t *src, size_t at) {
 
 // Rows to recolour around an edit. A query can colour one node by what its neighbour says, so
 // the nodes around the edit are redone too, up to this many rows.
-#define AROUND 120
+#define AROUND 24
 
 typedef struct { const uint8_t *src; size_t len; } Text;
 
@@ -554,7 +660,8 @@ static size_t captures_in(Grammar *g, const TSTree *tree, const uint8_t *src, ui
     while (!(stop && atomic_load(stop)) && ts_query_cursor_next_capture(c, &m, &ci)) {
         TSNode node = m.captures[ci].node;
         uint32_t a = ts_node_start_byte(node), b = ts_node_end_byte(node);
-        if (b <= from || a >= to || !predicates_hold(g, &m, src)) continue;
+        if (b <= from || a >= to) continue;
+        if (g->pat_has_pred[m.pattern_index] && !predicates_hold(g, &m, src)) continue;
         if ((n + 1) * 3 <= cap) {
             out[n * 3] = a;
             out[n * 3 + 1] = b;
@@ -906,15 +1013,22 @@ static void add(Job *j, const void *p, size_t n) {
 #define MOST_BYTES 1000000
 
 static uint8_t *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
     uint8_t *b = NULL;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long n = ftell(f);
-        rewind(f);
-        if (n > 0 && n <= MOST_BYTES && (b = ts_take((size_t)n))) *len = fread(b, 1, (size_t)n, f);
+    if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= MOST_BYTES) {
+        size_t want = (size_t)st.st_size;
+        b = ts_take(want);
+        size_t got = 0;
+        while (got < want) {
+            ssize_t r = read(fd, b + got, want - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        *len = got;
     }
-    fclose(f);
+    close(fd);
     return b;
 }
 
@@ -936,7 +1050,8 @@ static void run_job(Job *j, Grammar *g) {
         while (ts_query_cursor_next_capture(cursor, &m, &ci)) {
             uint32_t idx = m.captures[ci].index;
             uint8_t dk = g->decl_kind[idx];
-            if (!dk || !predicates_hold(g, &m, src)) continue;
+            if (!dk) continue;
+            if (g->pat_has_pred[m.pattern_index] && !predicates_hold(g, &m, src)) continue;
             TSNode node = m.captures[ci].node;
             TSPoint at = ts_node_start_point(node);
             uint32_t a = ts_node_start_byte(node), b = ts_node_end_byte(node);
